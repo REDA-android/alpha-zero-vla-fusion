@@ -26,20 +26,30 @@ class VisualSpecialistRouter:
         self._consistent_frames = 0
         self._prev_band_mean = None
 
-    def detect_game(self, description: str, controls: str) -> Optional[str]:
-        """Identify a public sample game from its brief text."""
+    def detect_game(
+        self, description: str, controls: str, frame: Optional[Image.Image] = None
+    ) -> Optional[str]:
+        """Identify a public sample game from its brief text and visual signature."""
         if self.detected_game is not None:
             return self.detected_game
 
         blob = f"{description} {controls}".lower()
-        if "asteroid" in blob or "capitalist" in blob:
+        if any(kw in blob for kw in ("asteroid", "capitalist", "mothership", "spacecraft", "spaceship", "galax")):
             self.detected_game = "asteroid_capitalist"
-        elif "off_line" in blob or "off-line" in blob or "offline" in blob:
+        elif any(kw in blob for kw in ("off_line", "off-line", "offline", "wire", "rail", "runner", "endless")):
             self.detected_game = "off_line"
-        elif "cavebot" in blob or "cave bot" in blob:
+        elif any(kw in blob for kw in ("cavebot", "cave bot", "drill", "excavat", "mining")):
             self.detected_game = "cavebots"
-        elif "blarglike" in blob or "blarg" in blob:
+        elif any(kw in blob for kw in ("blarglike", "blarg", "roguelike", "turn-based", "dungeon")):
             self.detected_game = "blarglike"
+        elif frame is not None:
+            # Visual fallback signature for dark space shooter (Asteroid Capitalist)
+            arr = np.asarray(frame.resize((64, 64), Image.BILINEAR), dtype=np.int16)
+            mean_luma = float(arr.mean())
+            r, g, b = arr[:, :, 0], arr[:, :, 1], arr[:, :, 2]
+            red_pixels = int(np.sum((r > 155) & ((r - g) > 50) & ((r - b) > 50)))
+            if mean_luma < 60.0 and red_pixels >= 6 and ("space" in blob or "shoot" in blob or "fire" in blob):
+                self.detected_game = "asteroid_capitalist"
 
         return self.detected_game
 
@@ -183,7 +193,7 @@ class VisualSpecialistRouter:
         if turn_count <= 3:
             return None
 
-        game = self.detect_game(description, controls)
+        game = self.detect_game(description, controls, frame=frame)
         if game == "asteroid_capitalist":
             return self._step_asteroid_capitalist(frame, turn_count, suggested_keys)
         if game == "off_line":
