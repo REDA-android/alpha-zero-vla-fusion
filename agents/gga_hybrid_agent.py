@@ -14,6 +14,7 @@ from agents.motion_tracker import MotionTracker
 from agents.smart_unstick import SmartUnstick
 from agents.specialists import VisualSpecialistRouter
 from agents.timing_gate import AdaptiveTimingGate
+from agents.visual_grid import VisualGridOverlay
 
 
 def to_pixels(params: dict, width: int, height: int) -> dict:
@@ -26,7 +27,7 @@ def to_pixels(params: dict, width: int, height: int) -> dict:
 
 
 class HybridGGAAgent:
-    """Dual-System Asynchronous Agent (v14): ControlProber + Loop-Aware Unstick + AlphaGo UCT + AlphaEvolve + Genie + JAX + Astra + Specialists + Gemma 4 31B."""
+    """Dual-System Asynchronous Agent (v16): Set-of-Mark Grid + Cradle Reflection + MAP-Elites + ControlProber + Astra + JAX + Gemma 4 31B."""
 
     def __init__(
         self,
@@ -47,6 +48,7 @@ class HybridGGAAgent:
         self.uct = AlphaEvolveUCT(exploration_c=1.4)
         self.specialist = VisualSpecialistRouter()
         self.prober = ControlProber(max_probes=5, effect_threshold=2.0)
+        self.grid = VisualGridOverlay(divisions=4)
         self.unstick = SmartUnstick(
             diff_threshold=1.5,
             unstick_turns_threshold=10,
@@ -197,20 +199,28 @@ class HybridGGAAgent:
             feedback = self.unstick.get_feedback_summary()
             genie_note = self.uct.get_genie_summary()
             probe_note = self.prober.get_summary()
+            if hud_diff > 2.0 or (diff >= 2.5 and not self.unstick.loop_detected):
+                reflection = f"Self-Reflection: SUCCESS (HUD delta={hud_diff:.1f}, scene diff={diff:.1f})."
+            else:
+                reflection = (
+                    f"Self-Reflection: FAILED/STAGNANT (diff={diff:.1f}, loop={self.unstick.loop_detected}). "
+                    "Do NOT repeat the previous action; try a different grid coordinate or key."
+                )
             coach_prompt = (
                 f"Brief: {self.parsed_brief.description}\n"
                 f"Controls: {self.parsed_brief.controls_raw}\n"
                 f"Hints: {self.parsed_brief.hint_text}\n"
+                f"{self.parsed_brief.genre_directive}\n"
                 f"{probe_note}\n"
-                f"Elapsed: {obs.elapsed_s:.1f}s | Screen diff: {diff:.1f} | HUD delta: {hud_diff:.1f} | "
-                f"Loop: {self.unstick.loop_detected} | "
-                f"Motion hotspot (0-999): x={hotspot[0]}, y={hotspot[1]} (intensity={motion_intensity:.1f}) | "
+                f"{reflection}\n"
+                f"Elapsed: {obs.elapsed_s:.1f}s | Motion hotspot (0-999): x={hotspot[0]}, y={hotspot[1]} (intensity={motion_intensity:.1f}) | "
                 f"{genie_note} | {feedback}\n"
                 f"Previous action: {self.last_action}\n"
                 "Your action:"
             )
             prev_frame = self._get_astra_prev_frame(obs.elapsed_s)
-            self.coach.submit_observation(frame, coach_prompt, prev_frame=prev_frame)
+            coach_frame = self.grid.annotate(frame)
+            self.coach.submit_observation(coach_frame, coach_prompt, prev_frame=prev_frame)
 
         # Store compressed thumbnail in Astra temporal buffer every 2 turns
         if self.turn_count % 2 == 1:

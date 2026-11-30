@@ -4,21 +4,39 @@ from typing import Dict, List, Optional, Tuple
 
 
 class AlphaEvolveUCT:
-    """AlphaGo UCT bandit + Genie transition memory + AlphaEvolve online macro-mutation (<0.1 ms)."""
+    """AlphaGo UCT bandit + Genie transition memory + OpenEvolve MAP-Elites + UI-Shift affordance (<0.1 ms)."""
 
     def __init__(self, exploration_c: float = 1.4) -> None:
         self.exploration_c = exploration_c
         self.total_steps: int = 0
         # action_json -> [count, total_reward, sum_dx, sum_dy, total_hud]
         self.stats: Dict[str, List[float]] = {}
+        # MAP-Elites niche -> (best_action_json, best_avg_reward)
+        self.niches: Dict[str, Tuple[str, float]] = {}
         self.evolved_macros: List[str] = []
         self.evolutions_count: int = 0
 
     def reset(self) -> None:
         self.total_steps = 0
         self.stats.clear()
+        self.niches.clear()
         self.evolved_macros.clear()
         self.evolutions_count = 0
+
+    @staticmethod
+    def _classify_niche(action_json: str) -> str:
+        try:
+            obj = json.loads(action_json)
+            tool = obj.get("tool", "")
+            if tool in ("click", "move"):
+                return "mouse_action"
+            if tool == "sequence":
+                steps = obj.get("params", {}).get("steps", [])
+                if steps and isinstance(steps[0], dict) and len(steps[0].get("keys", [])) >= 2:
+                    return "combo_macro"
+            return "single_key"
+        except Exception:
+            return "single_key"
 
     def record(
         self,
@@ -31,8 +49,9 @@ class AlphaEvolveUCT:
         if not action_json or action_json == "none":
             return
         self.total_steps += 1
-        # Reward prioritizes real HUD score/state progress + controlled screen motion
-        reward = min(hud_diff, 30.0) * 2.5 + min(mean_diff, 30.0) * 0.25
+        # UI-Shift affordance: reward controllable state transitions + real HUD progress
+        affordance = min(mean_diff, 25.0) * (0.35 if 1.5 <= mean_diff <= 25.0 else 0.15)
+        reward = min(hud_diff, 30.0) * 2.5 + affordance
         entry = self.stats.get(action_json)
         if entry is None:
             self.stats[action_json] = [1.0, reward, float(dx), float(dy), float(hud_diff)]
@@ -42,6 +61,13 @@ class AlphaEvolveUCT:
             entry[2] += float(dx)
             entry[3] += float(dy)
             entry[4] += float(hud_diff)
+
+        cur_entry = self.stats[action_json]
+        avg_r = cur_entry[1] / max(1.0, cur_entry[0])
+        niche = self._classify_niche(action_json)
+        best_niche = self.niches.get(niche)
+        if best_niche is None or avg_r > best_niche[1]:
+            self.niches[niche] = (action_json, avg_r)
 
     @staticmethod
     def _extract_keys(action_json: str) -> List[str]:
@@ -109,6 +135,13 @@ class AlphaEvolveUCT:
         for m_str in self.evolved_macros[-3:]:
             try:
                 candidates.append(json.loads(m_str))
+            except Exception:
+                continue
+        for elite_json, _ in self.niches.values():
+            try:
+                elite_obj = json.loads(elite_json)
+                if elite_obj not in candidates:
+                    candidates.append(elite_obj)
             except Exception:
                 continue
 

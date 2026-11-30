@@ -296,4 +296,37 @@ def test_cavebots_and_offline_keyword_detection():
     assert r2.detect_game("Avoid spikes on the track and dash", "Space") == "off_line"
 
 
+def test_visual_grid_overlay_does_not_mutate_input():
+    from agents.visual_grid import VisualGridOverlay
+
+    grid = VisualGridOverlay(divisions=4)
+    arr = np.zeros((128, 128, 3), dtype=np.uint8)
+    orig = Image.fromarray(arr)
+    annotated = grid.annotate(orig)
+    assert annotated.size == orig.size
+    assert np.asarray(orig).sum() == 0
+    assert np.asarray(annotated).sum() > 0
+
+
+def test_brief_parser_genre_classification():
+    from agents.brief_parser import BriefParser
+
+    p1 = BriefParser.parse("Shoot the boss spacecraft", "Arrow keys + Space")
+    assert p1.genre == "arcade_shooter"
+    p2 = BriefParser.parse("Match 3 tiles using mouse clicks", "Mouse click")
+    assert p2.genre == "puzzle_mouse"
+
+
+def test_alpha_evolve_map_elites_niches():
+    import json
+    from agents.evolution_uct import AlphaEvolveUCT
+
+    uct = AlphaEvolveUCT()
+    uct.record(json.dumps({"tool": "click", "params": {"x": 500, "y": 500}}), mean_diff=8.0, hud_diff=4.0)
+    uct.record(json.dumps({"tool": "sequence", "params": {"steps": [{"keys": ["a", "Space"]}]}}), mean_diff=10.0, hud_diff=5.0)
+    assert "mouse_action" in uct.niches
+    assert "combo_macro" in uct.niches
+
+
+
 
