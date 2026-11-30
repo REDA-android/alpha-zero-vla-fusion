@@ -9,17 +9,20 @@ class SmartUnstick:
     def __init__(
         self,
         diff_threshold: float = 1.5,
-        unstick_turns_threshold: int = 8,
+        unstick_turns_threshold: int = 10,
         unstick_seconds_threshold: float = 1.5,
+        unstick_cooldown_s: float = 0.6,
         history_len: int = 8,
     ):
         self.diff_threshold = diff_threshold
         self.unstick_turns_threshold = unstick_turns_threshold
         self.unstick_seconds_threshold = unstick_seconds_threshold
+        self.unstick_cooldown_s = unstick_cooldown_s
         self.prev_thumb: Optional[bytes] = None
         self.stagnant_turns: int = 0
         self.last_change_s: float = 0.0
         self.stagnant_duration_s: float = 0.0
+        self.last_unstick_s: float = -10.0
         self.recovery_idx: int = 0
         self.recent_outcomes: Deque[Tuple[str, float]] = deque(maxlen=history_len)
         self.action_stats: Dict[str, Tuple[int, float]] = {}
@@ -29,6 +32,7 @@ class SmartUnstick:
         self.stagnant_turns = 0
         self.last_change_s = 0.0
         self.stagnant_duration_s = 0.0
+        self.last_unstick_s = -10.0
         self.recovery_idx = 0
         self.recent_outcomes.clear()
         self.action_stats.clear()
@@ -64,11 +68,16 @@ class SmartUnstick:
 
         return diff
 
-    def is_stuck(self) -> bool:
+    def is_stuck(self, elapsed_s: float = 0.0) -> bool:
+        if (elapsed_s - self.last_unstick_s) < self.unstick_cooldown_s:
+            return False
         return (
             self.stagnant_duration_s >= self.unstick_seconds_threshold
             or self.stagnant_turns >= self.unstick_turns_threshold
         )
+
+    def mark_unstick_fired(self, elapsed_s: float) -> None:
+        self.last_unstick_s = elapsed_s
 
     def get_feedback_summary(self) -> str:
         """Return compact feedback for the VLM Coach prompt about recent action effectiveness."""

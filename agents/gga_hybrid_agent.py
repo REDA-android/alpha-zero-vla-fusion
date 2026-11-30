@@ -7,6 +7,7 @@ from PIL import Image
 
 from agents.async_coach import BackgroundCoach
 from agents.brief_parser import BriefParser, ParsedBrief
+from agents.motion_tracker import MotionTracker
 from agents.smart_unstick import SmartUnstick
 
 
@@ -20,7 +21,7 @@ def to_pixels(params: dict, width: int, height: int) -> dict:
 
 
 class HybridGGAAgent:
-    """Dual-System Asynchronous Agent: ~20 FPS Reflex Actor + Background Gemma 4 31B Coach."""
+    """Dual-System Asynchronous Agent: ~20 FPS Reflex Actor + MotionTracker + Background Gemma 4 31B Coach."""
 
     def __init__(
         self,
@@ -35,10 +36,12 @@ class HybridGGAAgent:
         self.reflex_interval_s = reflex_interval_s
 
         self.coach = BackgroundCoach(model=model, processor=processor, max_new_tokens=64)
+        self.motion = MotionTracker(grid_size=8)
         self.unstick = SmartUnstick(
             diff_threshold=1.5,
-            unstick_turns_threshold=8,
+            unstick_turns_threshold=10,
             unstick_seconds_threshold=1.5,
+            unstick_cooldown_s=0.6,
             history_len=8,
         )
 
@@ -63,6 +66,7 @@ class HybridGGAAgent:
         self.last_coach_update_id = -1
         self.active_plan_choice = None
         self.action_queue.clear()
+        self.motion.reset()
         self.unstick.reset()
         self.coach.reset()
         self.parsed_brief = BriefParser.parse(
@@ -100,12 +104,14 @@ class HybridGGAAgent:
             )
 
         diff = self.unstick.observe(frame, self.last_action, elapsed_s=obs.elapsed_s)
+        hotspot, motion_intensity = self.motion.update(frame)
         feedback = self.unstick.get_feedback_summary()
         coach_prompt = (
             f"Brief: {self.parsed_brief.description}\n"
             f"Controls: {self.parsed_brief.controls_raw}\n"
             f"Hints: {self.parsed_brief.hint_text}\n"
-            f"Elapsed: {obs.elapsed_s:.1f}s | Screen diff: {diff:.1f} | {feedback}\n"
+            f"Elapsed: {obs.elapsed_s:.1f}s | Screen diff: {diff:.1f} | "
+            f"Motion hotspot (0-999): x={hotspot[0]}, y={hotspot[1]} (intensity={motion_intensity:.1f}) | {feedback}\n"
             f"Previous action: {self.last_action}\n"
             "Your action:"
         )
@@ -123,9 +129,10 @@ class HybridGGAAgent:
         # 1. Proactive Start-Screen Unlocker during first 4 turns while Coach warms up
         if self.turn_count <= 4 and self.active_plan_choice is None:
             choice = self.unstick.next_start_unlock_choice()
-        # 2. Temporal / Turn Stuck Detector (> 1.5s frozen or >= 8 stagnant turns)
-        elif self.unstick.is_stuck():
+        # 2. Temporal / Turn Stuck Detector with cooldown
+        elif self.unstick.is_stuck(elapsed_s=obs.elapsed_s):
             self.unstick_triggers += 1
+            self.unstick.mark_unstick_fired(obs.elapsed_s)
             self.action_queue.clear()
             choice = self.unstick.next_recovery_choice(self.parsed_brief.suggested_keys)
         # 3. Execute queued Action Chunk from BackgroundCoach
