@@ -1,5 +1,10 @@
+import os
 from typing import Tuple
 import numpy as np
+
+# Keep 100% of GPU VRAM free for Gemma 4 31B; XLA CPU JIT is <0.2ms for 48x48 frames
+os.environ.setdefault("JAX_PLATFORMS", "cpu")
+os.environ.setdefault("XLA_PYTHON_CLIENT_PREALLOCATE", "false")
 
 try:
     import jax
