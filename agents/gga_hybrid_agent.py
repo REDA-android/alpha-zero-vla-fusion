@@ -7,9 +7,11 @@ from PIL import Image
 
 from agents.async_coach import BackgroundCoach
 from agents.brief_parser import BriefParser, ParsedBrief
+from agents.jax_vision import FastVisionKernel
 from agents.motion_tracker import MotionTracker
 from agents.smart_unstick import SmartUnstick
 from agents.specialists import VisualSpecialistRouter
+from agents.timing_gate import AdaptiveTimingGate
 
 
 def to_pixels(params: dict, width: int, height: int) -> dict:
@@ -22,7 +24,7 @@ def to_pixels(params: dict, width: int, height: int) -> dict:
 
 
 class HybridGGAAgent:
-    """Dual-System Asynchronous Agent (v9): Visual Specialists + ~20 FPS Reflex Actor + Motion Relocation + Gemma 4 31B Coach."""
+    """Dual-System Asynchronous Agent (v11): JAX Vision + Astra 2-Frame Memory + Timing Gate + Specialists + Gemma 4 31B."""
 
     def __init__(
         self,
@@ -38,6 +40,8 @@ class HybridGGAAgent:
 
         self.coach = BackgroundCoach(model=model, processor=processor, max_new_tokens=80)
         self.motion = MotionTracker(grid_size=8)
+        self.vision = FastVisionKernel()
+        self.timing_gate = AdaptiveTimingGate(switch_threshold=0.25, max_hold_s=1.2)
         self.specialist = VisualSpecialistRouter()
         self.unstick = SmartUnstick(
             diff_threshold=1.5,
@@ -54,10 +58,12 @@ class HybridGGAAgent:
         self.unstick_triggers: int = 0
         self.specialist_hits: int = 0
         self.relocated_clicks: int = 0
+        self.hud_events: int = 0
         self.parsed_brief: Optional[ParsedBrief] = None
         self.last_coach_update_id: int = -1
         self.active_plan_choice: Optional[dict] = None
         self.action_queue: Deque[dict] = deque()
+        self.astra_buffer: Deque[tuple[float, Image.Image]] = deque(maxlen=6)
 
     @property
     def coach_updates(self) -> int:
@@ -69,10 +75,14 @@ class HybridGGAAgent:
         self.unstick_triggers = 0
         self.specialist_hits = 0
         self.relocated_clicks = 0
+        self.hud_events = 0
         self.last_coach_update_id = -1
         self.active_plan_choice = None
         self.action_queue.clear()
+        self.astra_buffer.clear()
         self.motion.reset()
+        self.vision.reset()
+        self.timing_gate.reset()
         self.specialist.reset()
         self.unstick.reset()
         self.coach.reset()
@@ -87,10 +97,7 @@ class HybridGGAAgent:
         return self.action_cls(tool, params)
 
     def _relocate_choice(self, choice: dict, prompt_t: float) -> Optional[dict]:
-        """Relocate delayed click/move/aim coordinates using MotionTracker velocity.
-
-        Returns None if a scene cut occurred after prompt_t.
-        """
+        """Relocate delayed click/move/aim coordinates using MotionTracker velocity."""
         out = json.loads(json.dumps(choice))
         tool = out.get("tool")
         params = out.get("params", {})
@@ -120,7 +127,6 @@ class HybridGGAAgent:
             return best
         keys = self.parsed_brief.suggested_keys if self.parsed_brief else ["Space"]
         k = keys[self.turn_count % min(3, len(keys))]
-        # Simultaneous fire + movement when Space is available
         if "Space" in keys and k != "Space":
             combo = [k, "Space"]
         else:
@@ -129,6 +135,15 @@ class HybridGGAAgent:
             "tool": "sequence",
             "params": {"steps": [{"keys": combo, "buttons": [], "x": 500, "y": 500, "duration_ms": 0}]},
         }
+
+    def _get_astra_prev_frame(self, now_s: float) -> Optional[Image.Image]:
+        """Return a frame from ~0.35s-0.8s ago for Project Astra temporal context."""
+        for ts, img in self.astra_buffer:
+            if 0.30 <= (now_s - ts) <= 1.0:
+                return img
+        if len(self.astra_buffer) >= 3:
+            return self.astra_buffer[0][1]
+        return None
 
     def step(self, obs: Any, tools: Any = None) -> Any:
         start = time.time()
@@ -148,8 +163,12 @@ class HybridGGAAgent:
 
         diff = self.unstick.observe(frame, self.last_action, elapsed_s=obs.elapsed_s)
         hotspot, motion_intensity = self.motion.update(frame)
+        vmetrics = self.vision.process(frame)
+        hud_diff = vmetrics["hud_diff"]
+        if hud_diff > 3.0:
+            self.hud_events += 1
 
-        # 0. Fast Visual Specialist Router for the 4 public sample games
+        # 0. Fast Visual Specialist Router for recognized public games
         specialist_choice = self.specialist.act(
             frame=frame,
             description=self.parsed_brief.description,
@@ -159,24 +178,32 @@ class HybridGGAAgent:
             suggested_keys=self.parsed_brief.suggested_keys,
         )
 
-        # Timing Gate: avoid flooding BackgroundCoach on static frames or when a specialist is active
-        should_query_coach = specialist_choice is None and (
-            self.active_plan_choice is None
-            or diff >= 0.8
-            or (self.turn_count % 4 == 0)
-        )
-        if should_query_coach:
+        # Quantum-inspired AdaptiveTimingGate + Project Astra 2-frame memory
+        if self.timing_gate.should_query(
+            now_s=obs.elapsed_s,
+            mean_diff=vmetrics["mean_diff"],
+            hud_diff=hud_diff,
+            has_active_plan=self.active_plan_choice is not None,
+            specialist_active=specialist_choice is not None,
+        ):
             feedback = self.unstick.get_feedback_summary()
             coach_prompt = (
                 f"Brief: {self.parsed_brief.description}\n"
                 f"Controls: {self.parsed_brief.controls_raw}\n"
                 f"Hints: {self.parsed_brief.hint_text}\n"
-                f"Elapsed: {obs.elapsed_s:.1f}s | Screen diff: {diff:.1f} | "
+                f"Elapsed: {obs.elapsed_s:.1f}s | Screen diff: {diff:.1f} | HUD delta: {hud_diff:.1f} | "
                 f"Motion hotspot (0-999): x={hotspot[0]}, y={hotspot[1]} (intensity={motion_intensity:.1f}) | {feedback}\n"
                 f"Previous action: {self.last_action}\n"
                 "Your action:"
             )
-            self.coach.submit_observation(frame, coach_prompt)
+            prev_frame = self._get_astra_prev_frame(obs.elapsed_s)
+            self.coach.submit_observation(frame, coach_prompt, prev_frame=prev_frame)
+
+        # Store compressed thumbnail in Astra temporal buffer every 2 turns
+        if self.turn_count % 2 == 1:
+            thumb = frame.copy()
+            thumb.thumbnail((384, 384))
+            self.astra_buffer.append((obs.elapsed_s, thumb))
 
         # Pull latest Coach plan if updated, applying dynamic click relocation
         plan_chunk, update_id, prompt_t = self.coach.get_latest_plan()

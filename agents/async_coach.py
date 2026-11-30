@@ -35,7 +35,7 @@ class BackgroundCoach:
 
         self._lock = threading.Lock()
         self._new_obs_event = threading.Event()
-        self._pending: Optional[Tuple[Image.Image, str, int, float]] = None
+        self._pending: Optional[Tuple[Image.Image, Optional[Image.Image], str, int, float]] = None
         self._epoch: int = 0
         self._latest_plan: Optional[List[dict]] = None
         self._latest_prompt_t: float = 0.0
@@ -59,11 +59,19 @@ class BackgroundCoach:
         self._stopped = True
         self._new_obs_event.set()
 
-    def submit_observation(self, frame: Image.Image, user_text: str) -> None:
-        """Non-blocking: replaces any unconsumed frame with the freshest one."""
+    def submit_observation(
+        self, frame: Image.Image, user_text: str, prev_frame: Optional[Image.Image] = None
+    ) -> None:
+        """Non-blocking: replaces any unconsumed frame with the freshest one (+ Astra prev_frame)."""
         now = time.time()
         with self._lock:
-            self._pending = (frame.copy(), user_text, self._epoch, now)
+            self._pending = (
+                frame.copy(),
+                prev_frame.copy() if prev_frame is not None else None,
+                user_text,
+                self._epoch,
+                now,
+            )
         self._new_obs_event.set()
 
     def get_latest_plan(self) -> Tuple[Optional[List[dict]], int, float]:
@@ -95,13 +103,26 @@ class BackgroundCoach:
             pass
         return None
 
-    def _infer(self, frame: Image.Image, user_text: str) -> Optional[List[dict]]:
+    def _infer(
+        self, frame: Image.Image, prev_frame: Optional[Image.Image], user_text: str
+    ) -> Optional[List[dict]]:
+        if prev_frame is not None:
+            content = [
+                {"type": "image"},
+                {"type": "image"},
+                {"type": "text", "text": f"[Astra Temporal Stream: Image 1 = ~0.5s ago, Image 2 = NOW (use Image 2 0-999 coords)]\n{user_text}"},
+            ]
+            images = [prev_frame, frame]
+        else:
+            content = [{"type": "image"}, {"type": "text", "text": user_text}]
+            images = [frame]
+
         messages = [
             {"role": "system", "content": [{"type": "text", "text": COACH_RULES}]},
-            {"role": "user", "content": [{"type": "image"}, {"type": "text", "text": user_text}]},
+            {"role": "user", "content": content},
         ]
         prompt = self.processor.apply_chat_template(messages, add_generation_prompt=True) + START_PREFIX
-        inputs = self.processor(text=prompt, images=[frame], return_tensors="pt").to(self.model.device)
+        inputs = self.processor(text=prompt, images=images, return_tensors="pt").to(self.model.device)
         reply = self.model.generate(
             **inputs,
             max_new_tokens=self.max_new_tokens,
@@ -128,10 +149,10 @@ class BackgroundCoach:
             if item is None:
                 continue
 
-            frame, user_text, epoch, prompt_t = item
+            frame, prev_frame, user_text, epoch, prompt_t = item
             t0 = time.time()
             try:
-                plan = self._infer(frame, user_text)
+                plan = self._infer(frame, prev_frame, user_text)
             except Exception:
                 plan = None
             elapsed = time.time() - t0

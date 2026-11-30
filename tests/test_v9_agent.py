@@ -201,3 +201,36 @@ def test_hybrid_agent_v9_fast_step_and_reset():
         assert agent.specialist.detected_game is None
     finally:
         agent.coach.stop()
+
+
+def test_fast_vision_kernel_hud_and_red_target():
+    from agents.jax_vision import FastVisionKernel
+
+    vk = FastVisionKernel()
+    f1 = np.zeros((96, 96, 3), dtype=np.uint8)
+    vk.process(Image.fromarray(f1))
+
+    f2 = np.zeros((96, 96, 3), dtype=np.uint8)
+    # Change top HUD score bar + add red target in upper playfield
+    f2[:8, :40] = [255, 255, 255]
+    f2[20:35, 60:75] = [230, 20, 20]
+    m = vk.process(Image.fromarray(f2))
+
+    assert m["hud_diff"] > 20.0
+    assert m["red_count"] > 10
+    assert m["red_target"][0] > 550
+
+
+def test_adaptive_timing_gate():
+    from agents.timing_gate import AdaptiveTimingGate
+
+    gate = AdaptiveTimingGate(switch_threshold=0.25, max_hold_s=1.2)
+    # First turn without active plan -> must query
+    assert gate.should_query(now_s=0.1, mean_diff=0.0, hud_diff=0.0, has_active_plan=False, specialist_active=False)
+    # Static frame right after -> skip
+    assert not gate.should_query(now_s=0.2, mean_diff=0.1, hud_diff=0.0, has_active_plan=True, specialist_active=False)
+    # Sudden HUD score change -> urgent query
+    assert gate.should_query(now_s=0.3, mean_diff=1.0, hud_diff=10.0, has_active_plan=True, specialist_active=False)
+    # Specialist active -> always skip
+    assert not gate.should_query(now_s=2.0, mean_diff=30.0, hud_diff=20.0, has_active_plan=True, specialist_active=True)
+
