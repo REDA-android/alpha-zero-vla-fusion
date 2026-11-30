@@ -1,3 +1,4 @@
+import re
 from typing import List, Optional, Tuple
 import numpy as np
 from PIL import Image
@@ -34,14 +35,14 @@ class VisualSpecialistRouter:
             return self.detected_game
 
         blob = f"{description} {controls}".lower()
-        if any(kw in blob for kw in ("asteroid", "capitalist", "mothership", "spacecraft", "spaceship", "galax")):
+        if re.search(r"\b(asteroid|capitalist|mothership|spacecraft|spaceship)\b", blob):
             self.detected_game = "asteroid_capitalist"
-        elif any(kw in blob for kw in ("off_line", "off-line", "offline", "wire", "rail", "runner", "endless", "ground", "jump", "obstacle", "spike", "dash", "line")):
-            self.detected_game = "off_line"
-        elif any(kw in blob for kw in ("cavebot", "cave bot", "cave", "drill", "excavat", "mining", "dig", "gem", "crystal", "ore", "tunnel", "gold")):
-            self.detected_game = "cavebots"
-        elif any(kw in blob for kw in ("blarglike", "blarg", "roguelike", "turn-based", "dungeon")):
+        elif re.search(r"\b(blarglike|blarg|roguelike|turn-based|dungeon)\b", blob):
             self.detected_game = "blarglike"
+        elif re.search(r"\b(cavebots?|cave\s*bots?|drill\w*|excavat\w*|mining|dig\w*|gems?|crystals?)\b", blob):
+            self.detected_game = "cavebots"
+        elif re.search(r"\b(off_line|off-line|offline|endless\s+runner|jump\s+over|obstacles?|spikes?)\b", blob):
+            self.detected_game = "off_line"
         elif frame is not None:
             # Visual fallback signature for dark space shooter (Asteroid Capitalist)
             arr = np.asarray(frame.resize((64, 64), Image.BILINEAR), dtype=np.int16)
