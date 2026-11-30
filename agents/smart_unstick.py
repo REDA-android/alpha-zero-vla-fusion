@@ -128,3 +128,20 @@ class SmartUnstick:
         choice = candidates[self.recovery_idx % len(candidates)]
         self.recovery_idx += 1
         return choice
+
+    def get_best_effective_action(self) -> Optional[dict]:
+        """Return the previously tried action with highest average screen-change score."""
+        import json
+        best_score = 2.0
+        best_act = None
+        for act_str, (cnt, total_diff) in self.action_stats.items():
+            avg = total_diff / max(1, cnt)
+            if avg > best_score:
+                try:
+                    parsed = json.loads(act_str)
+                    if isinstance(parsed, dict) and "tool" in parsed:
+                        best_score = avg
+                        best_act = parsed
+                except Exception:
+                    continue
+        return best_act

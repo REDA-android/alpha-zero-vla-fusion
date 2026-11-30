@@ -80,6 +80,9 @@ class HybridGGAAgent:
         return self.action_cls(tool, params)
 
     def _default_reflex_choice(self) -> dict:
+        best = self.unstick.get_best_effective_action()
+        if best is not None:
+            return best
         keys = self.parsed_brief.suggested_keys if self.parsed_brief else ["Space"]
         k = keys[self.turn_count % min(3, len(keys))]
         return {
@@ -138,9 +141,17 @@ class HybridGGAAgent:
         # 3. Execute queued Action Chunk from BackgroundCoach
         elif self.action_queue:
             choice = self.action_queue.popleft()
-        # 4. Maintain active Coach plan (smooth key hold) or fast reflex fallback
+        # 4. Maintain active Coach plan with real-time motion hotspot aim-assist for mouse games
         elif self.active_plan_choice is not None:
-            choice = self.active_plan_choice
+            choice = json.loads(json.dumps(self.active_plan_choice))
+            if (
+                self.parsed_brief.uses_mouse
+                and motion_intensity > 3.0
+                and choice.get("tool") == "sequence"
+                and choice.get("params", {}).get("steps")
+            ):
+                choice["params"]["steps"][0]["x"] = hotspot[0]
+                choice["params"]["steps"][0]["y"] = hotspot[1]
         else:
             choice = self._default_reflex_choice()
 
