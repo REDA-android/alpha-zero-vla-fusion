@@ -234,3 +234,23 @@ def test_adaptive_timing_gate():
     # Specialist active -> always skip
     assert not gate.should_query(now_s=2.0, mean_diff=30.0, hud_diff=20.0, has_active_plan=True, specialist_active=True)
 
+
+def test_alpha_evolve_uct():
+    import json
+    from agents.evolution_uct import AlphaEvolveUCT
+
+    uct = AlphaEvolveUCT()
+    a1 = json.dumps({"tool": "sequence", "params": {"steps": [{"keys": ["ArrowRight"], "buttons": [], "x": 500, "y": 500, "duration_ms": 0}]}})
+    a2 = json.dumps({"tool": "sequence", "params": {"steps": [{"keys": ["Space"], "buttons": [], "x": 500, "y": 500, "duration_ms": 0}]}})
+
+    uct.record(a1, mean_diff=8.0, hud_diff=5.0, dx=40, dy=0)
+    uct.record(a2, mean_diff=4.0, hud_diff=10.0, dx=0, dy=-10)
+
+    macro = uct.evolve_macro()
+    assert macro is not None
+    assert set(macro["params"]["steps"][0]["keys"]) == {"ArrowRight", "Space"}
+    assert "Genie best=" in uct.get_genie_summary()
+    picked = uct.select_action(["ArrowRight", "Space"])
+    assert picked["tool"] == "sequence"
+
+

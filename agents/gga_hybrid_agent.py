@@ -7,6 +7,7 @@ from PIL import Image
 
 from agents.async_coach import BackgroundCoach
 from agents.brief_parser import BriefParser, ParsedBrief
+from agents.evolution_uct import AlphaEvolveUCT
 from agents.jax_vision import FastVisionKernel
 from agents.motion_tracker import MotionTracker
 from agents.smart_unstick import SmartUnstick
@@ -24,7 +25,7 @@ def to_pixels(params: dict, width: int, height: int) -> dict:
 
 
 class HybridGGAAgent:
-    """Dual-System Asynchronous Agent (v11): JAX Vision + Astra 2-Frame Memory + Timing Gate + Specialists + Gemma 4 31B."""
+    """Dual-System Asynchronous Agent (v13): AlphaGo UCT + AlphaEvolve + Genie + JAX + Astra + Specialists + Gemma 4 31B."""
 
     def __init__(
         self,
@@ -42,6 +43,7 @@ class HybridGGAAgent:
         self.motion = MotionTracker(grid_size=8)
         self.vision = FastVisionKernel()
         self.timing_gate = AdaptiveTimingGate(switch_threshold=0.25, max_hold_s=1.2)
+        self.uct = AlphaEvolveUCT(exploration_c=1.4)
         self.specialist = VisualSpecialistRouter()
         self.unstick = SmartUnstick(
             diff_threshold=1.5,
@@ -59,6 +61,7 @@ class HybridGGAAgent:
         self.specialist_hits: int = 0
         self.relocated_clicks: int = 0
         self.hud_events: int = 0
+        self.prev_hotspot: tuple[int, int] = (500, 500)
         self.parsed_brief: Optional[ParsedBrief] = None
         self.last_coach_update_id: int = -1
         self.active_plan_choice: Optional[dict] = None
@@ -76,6 +79,7 @@ class HybridGGAAgent:
         self.specialist_hits = 0
         self.relocated_clicks = 0
         self.hud_events = 0
+        self.prev_hotspot = (500, 500)
         self.last_coach_update_id = -1
         self.active_plan_choice = None
         self.action_queue.clear()
@@ -83,6 +87,7 @@ class HybridGGAAgent:
         self.motion.reset()
         self.vision.reset()
         self.timing_gate.reset()
+        self.uct.reset()
         self.specialist.reset()
         self.unstick.reset()
         self.coach.reset()
@@ -122,19 +127,8 @@ class HybridGGAAgent:
         return out
 
     def _default_reflex_choice(self) -> dict:
-        best = self.unstick.get_best_effective_action()
-        if best is not None:
-            return best
         keys = self.parsed_brief.suggested_keys if self.parsed_brief else ["Space"]
-        k = keys[self.turn_count % min(3, len(keys))]
-        if "Space" in keys and k != "Space":
-            combo = [k, "Space"]
-        else:
-            combo = [k]
-        return {
-            "tool": "sequence",
-            "params": {"steps": [{"keys": combo, "buttons": [], "x": 500, "y": 500, "duration_ms": 0}]},
-        }
+        return self.uct.select_action(keys)
 
     def _get_astra_prev_frame(self, now_s: float) -> Optional[Image.Image]:
         """Return a frame from ~0.35s-0.8s ago for Project Astra temporal context."""
@@ -168,6 +162,14 @@ class HybridGGAAgent:
         if hud_diff > 3.0:
             self.hud_events += 1
 
+        # Record action outcome in AlphaGo UCT + Genie transition memory
+        dx = hotspot[0] - self.prev_hotspot[0]
+        dy = hotspot[1] - self.prev_hotspot[1]
+        self.prev_hotspot = hotspot
+        self.uct.record(self.last_action, mean_diff=vmetrics["mean_diff"], hud_diff=hud_diff, dx=dx, dy=dy)
+        if self.turn_count % 20 == 0:
+            self.uct.evolve_macro()
+
         # 0. Fast Visual Specialist Router for recognized public games
         specialist_choice = self.specialist.act(
             frame=frame,
@@ -178,7 +180,7 @@ class HybridGGAAgent:
             suggested_keys=self.parsed_brief.suggested_keys,
         )
 
-        # Quantum-inspired AdaptiveTimingGate + Project Astra 2-frame memory
+        # Quantum-inspired AdaptiveTimingGate + Project Astra 2-frame memory + Genie/Aeneas summary
         if self.timing_gate.should_query(
             now_s=obs.elapsed_s,
             mean_diff=vmetrics["mean_diff"],
@@ -187,12 +189,14 @@ class HybridGGAAgent:
             specialist_active=specialist_choice is not None,
         ):
             feedback = self.unstick.get_feedback_summary()
+            genie_note = self.uct.get_genie_summary()
             coach_prompt = (
                 f"Brief: {self.parsed_brief.description}\n"
                 f"Controls: {self.parsed_brief.controls_raw}\n"
                 f"Hints: {self.parsed_brief.hint_text}\n"
                 f"Elapsed: {obs.elapsed_s:.1f}s | Screen diff: {diff:.1f} | HUD delta: {hud_diff:.1f} | "
-                f"Motion hotspot (0-999): x={hotspot[0]}, y={hotspot[1]} (intensity={motion_intensity:.1f}) | {feedback}\n"
+                f"Motion hotspot (0-999): x={hotspot[0]}, y={hotspot[1]} (intensity={motion_intensity:.1f}) | "
+                f"{genie_note} | {feedback}\n"
                 f"Previous action: {self.last_action}\n"
                 "Your action:"
             )
