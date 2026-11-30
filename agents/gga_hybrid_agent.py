@@ -7,6 +7,7 @@ from PIL import Image
 
 from agents.async_coach import BackgroundCoach
 from agents.brief_parser import BriefParser, ParsedBrief
+from agents.control_prober import ControlProber
 from agents.evolution_uct import AlphaEvolveUCT
 from agents.jax_vision import FastVisionKernel
 from agents.motion_tracker import MotionTracker
@@ -25,7 +26,7 @@ def to_pixels(params: dict, width: int, height: int) -> dict:
 
 
 class HybridGGAAgent:
-    """Dual-System Asynchronous Agent (v13): AlphaGo UCT + AlphaEvolve + Genie + JAX + Astra + Specialists + Gemma 4 31B."""
+    """Dual-System Asynchronous Agent (v14): ControlProber + Loop-Aware Unstick + AlphaGo UCT + AlphaEvolve + Genie + JAX + Astra + Specialists + Gemma 4 31B."""
 
     def __init__(
         self,
@@ -45,6 +46,7 @@ class HybridGGAAgent:
         self.timing_gate = AdaptiveTimingGate(switch_threshold=0.25, max_hold_s=1.2)
         self.uct = AlphaEvolveUCT(exploration_c=1.4)
         self.specialist = VisualSpecialistRouter()
+        self.prober = ControlProber(max_probes=5, effect_threshold=2.0)
         self.unstick = SmartUnstick(
             diff_threshold=1.5,
             unstick_turns_threshold=10,
@@ -89,6 +91,7 @@ class HybridGGAAgent:
         self.timing_gate.reset()
         self.uct.reset()
         self.specialist.reset()
+        self.prober.reset()
         self.unstick.reset()
         self.coach.reset()
         self.parsed_brief = BriefParser.parse(
@@ -127,7 +130,9 @@ class HybridGGAAgent:
         return out
 
     def _default_reflex_choice(self) -> dict:
-        keys = self.parsed_brief.suggested_keys if self.parsed_brief else ["Space"]
+        keys = self.prober.get_effective_keys() or (
+            self.parsed_brief.suggested_keys if self.parsed_brief else ["Space"]
+        )
         return self.uct.select_action(keys)
 
     def _get_astra_prev_frame(self, now_s: float) -> Optional[Image.Image]:
@@ -161,6 +166,7 @@ class HybridGGAAgent:
         hud_diff = vmetrics["hud_diff"]
         if hud_diff > 3.0:
             self.hud_events += 1
+        self.prober.observe_outcome(vmetrics["mean_diff"], hud_diff)
 
         # Record action outcome in AlphaGo UCT + Genie transition memory
         dx = hotspot[0] - self.prev_hotspot[0]
@@ -180,7 +186,7 @@ class HybridGGAAgent:
             suggested_keys=self.parsed_brief.suggested_keys,
         )
 
-        # Quantum-inspired AdaptiveTimingGate + Project Astra 2-frame memory + Genie/Aeneas summary
+        # Quantum-inspired AdaptiveTimingGate + Project Astra 2-frame memory + Genie/Aeneas + ControlProber
         if self.timing_gate.should_query(
             now_s=obs.elapsed_s,
             mean_diff=vmetrics["mean_diff"],
@@ -190,11 +196,14 @@ class HybridGGAAgent:
         ):
             feedback = self.unstick.get_feedback_summary()
             genie_note = self.uct.get_genie_summary()
+            probe_note = self.prober.get_summary()
             coach_prompt = (
                 f"Brief: {self.parsed_brief.description}\n"
                 f"Controls: {self.parsed_brief.controls_raw}\n"
                 f"Hints: {self.parsed_brief.hint_text}\n"
+                f"{probe_note}\n"
                 f"Elapsed: {obs.elapsed_s:.1f}s | Screen diff: {diff:.1f} | HUD delta: {hud_diff:.1f} | "
+                f"Loop: {self.unstick.loop_detected} | "
                 f"Motion hotspot (0-999): x={hotspot[0]}, y={hotspot[1]} (intensity={motion_intensity:.1f}) | "
                 f"{genie_note} | {feedback}\n"
                 f"Previous action: {self.last_action}\n"
@@ -223,21 +232,31 @@ class HybridGGAAgent:
                 self.action_queue.extend(relocated_chunk)
                 self.active_plan_choice = relocated_chunk[-1]
 
+        is_tb = self.specialist.is_turn_based
+        is_stuck_now = self.unstick.is_stuck(elapsed_s=obs.elapsed_s, is_turn_based=is_tb)
+
         # 1. Proactive Start-Screen Unlocker during first 4 turns while Coach warms up
         if self.turn_count <= 4 and self.active_plan_choice is None and specialist_choice is None:
             choice = self.unstick.next_start_unlock_choice()
-        # 2. Visual Specialist for recognized public games (unless stuck)
-        elif specialist_choice is not None and not self.unstick.is_stuck(elapsed_s=obs.elapsed_s):
+        # 2. Online Control Auto-Calibration (turns 5-10) for unknown/hidden games
+        elif (
+            self.active_plan_choice is None
+            and self.prober.should_probe(self.turn_count, specialist_active=(specialist_choice is not None))
+        ):
+            probe_choice = self.prober.next_probe(self.parsed_brief.suggested_keys)
+            choice = probe_choice if probe_choice is not None else self._default_reflex_choice()
+        # 3. Visual Specialist for recognized public games (unless stuck)
+        elif specialist_choice is not None and not is_stuck_now:
             self.specialist_hits += 1
             choice = specialist_choice
-        # 3. Temporal / Turn Stuck Detector with cooldown (relaxed for turn-based games)
-        elif self.unstick.is_stuck(elapsed_s=obs.elapsed_s) and not (
-            self.specialist.is_turn_based and self.turn_count % 3 != 0
-        ):
+        # 4. Temporal / Loop Stuck Detector with cooldown (relaxed for turn-based games)
+        elif is_stuck_now and not (is_tb and self.turn_count % 3 != 0):
             self.unstick_triggers += 1
             self.unstick.mark_unstick_fired(obs.elapsed_s)
             self.action_queue.clear()
-            choice = self.unstick.next_recovery_choice(self.parsed_brief.suggested_keys)
+            choice = self.unstick.next_recovery_choice(
+                self.prober.get_effective_keys() or self.parsed_brief.suggested_keys
+            )
         # 4. Execute queued Action Chunk from BackgroundCoach
         elif self.action_queue:
             choice = self.action_queue.popleft()

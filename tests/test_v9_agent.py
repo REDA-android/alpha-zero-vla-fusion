@@ -254,3 +254,46 @@ def test_alpha_evolve_uct():
     assert picked["tool"] == "sequence"
 
 
+def test_control_prober_discovers_effective_key():
+    from agents.control_prober import ControlProber
+
+    prober = ControlProber(max_probes=5, effect_threshold=2.0)
+    assert prober.should_probe(turn_count=5, specialist_active=False)
+    a1 = prober.next_probe(["z", "x"])
+    assert a1["params"]["key"] == "z"
+    prober.observe_outcome(mean_diff=0.2, hud_diff=0.0)
+
+    a2 = prober.next_probe(["z", "x"])
+    assert a2["params"]["key"] == "x"
+    prober.observe_outcome(mean_diff=12.0, hud_diff=3.0)
+
+    assert prober.get_effective_keys() == ["x"]
+    assert "x(+" in prober.get_summary()
+
+
+def test_smart_unstick_loop_detection_and_turn_based():
+    from agents.smart_unstick import SmartUnstick
+
+    su = SmartUnstick(diff_threshold=1.5, unstick_turns_threshold=10, unstick_seconds_threshold=1.5)
+    f_a = np.zeros((64, 64, 3), dtype=np.uint8)
+    f_b = np.zeros((64, 64, 3), dtype=np.uint8)
+    f_b[10:30, 10:30] = 200  # High diff between A and B so stagnant_turns stays 0
+
+    for i in range(8):
+        img = Image.fromarray(f_a if i % 2 == 0 else f_b)
+        su.observe(img, "move", elapsed_s=i * 0.1)
+
+    assert su.loop_detected is True
+    assert su.is_stuck(elapsed_s=0.8, is_turn_based=False) is True
+    # Turn-based games tolerate oscillation without spamming unstick
+    assert su.is_stuck(elapsed_s=0.8, is_turn_based=True) is False
+
+
+def test_cavebots_and_offline_keyword_detection():
+    r1 = VisualSpecialistRouter()
+    assert r1.detect_game("Dig through rocks and collect gems", "WASD") == "cavebots"
+    r2 = VisualSpecialistRouter()
+    assert r2.detect_game("Avoid spikes on the track and dash", "Space") == "off_line"
+
+
+

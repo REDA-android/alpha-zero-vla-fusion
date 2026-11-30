@@ -36,9 +36,9 @@ class VisualSpecialistRouter:
         blob = f"{description} {controls}".lower()
         if any(kw in blob for kw in ("asteroid", "capitalist", "mothership", "spacecraft", "spaceship", "galax")):
             self.detected_game = "asteroid_capitalist"
-        elif any(kw in blob for kw in ("off_line", "off-line", "offline", "wire", "rail", "runner", "endless")):
+        elif any(kw in blob for kw in ("off_line", "off-line", "offline", "wire", "rail", "runner", "endless", "ground", "jump", "obstacle", "spike", "dash", "line")):
             self.detected_game = "off_line"
-        elif any(kw in blob for kw in ("cavebot", "cave bot", "drill", "excavat", "mining")):
+        elif any(kw in blob for kw in ("cavebot", "cave bot", "cave", "drill", "excavat", "mining", "dig", "gem", "crystal", "ore", "tunnel", "gold")):
             self.detected_game = "cavebots"
         elif any(kw in blob for kw in ("blarglike", "blarg", "roguelike", "turn-based", "dungeon")):
             self.detected_game = "blarglike"

@@ -26,6 +26,9 @@ class SmartUnstick:
         self.recovery_idx: int = 0
         self.recent_outcomes: Deque[Tuple[str, float]] = deque(maxlen=history_len)
         self.action_stats: Dict[str, Tuple[int, float]] = {}
+        self.frame_hashes: Deque[bytes] = deque(maxlen=10)
+        self.loop_detected: bool = False
+        self.loop_triggers: int = 0
 
     def reset(self) -> None:
         self.prev_thumb = None
@@ -36,14 +39,34 @@ class SmartUnstick:
         self.recovery_idx = 0
         self.recent_outcomes.clear()
         self.action_stats.clear()
+        self.frame_hashes.clear()
+        self.loop_detected = False
+        self.loop_triggers = 0
 
     @staticmethod
     def _downsample(frame: Image.Image) -> bytes:
         return frame.convert("L").resize((64, 64), Image.BILINEAR).tobytes()
 
+    @staticmethod
+    def _hash16(frame: Image.Image) -> bytes:
+        # Quantized 16x16 perceptual signature robust to minor UI cursor/sparkle jitter
+        raw = frame.convert("L").resize((16, 16), Image.BILINEAR).tobytes()
+        return bytes((b >> 4) for b in raw)
+
     def observe(self, frame: Image.Image, last_action: str, elapsed_s: float = 0.0) -> float:
-        """Compute frame difference [0..255] and update temporal + turn stagnation."""
+        """Compute frame difference [0..255], perceptual loop detection, and stagnation."""
         curr = self._downsample(frame)
+        h16 = self._hash16(frame)
+        self.frame_hashes.append(h16)
+
+        # Detect 2-frame / 3-frame oscillation loops (same quantized screen >= 4 times in last 10 frames)
+        if len(self.frame_hashes) >= 6 and self.frame_hashes.count(h16) >= 4:
+            if not self.loop_detected:
+                self.loop_triggers += 1
+            self.loop_detected = True
+        else:
+            self.loop_detected = False
+
         if self.prev_thumb is None:
             self.prev_thumb = curr
             self.last_change_s = elapsed_s
@@ -68,12 +91,15 @@ class SmartUnstick:
 
         return diff
 
-    def is_stuck(self, elapsed_s: float = 0.0) -> bool:
+    def is_stuck(self, elapsed_s: float = 0.0, is_turn_based: bool = False) -> bool:
         if (elapsed_s - self.last_unstick_s) < self.unstick_cooldown_s:
             return False
+        turns_thresh = self.unstick_turns_threshold * 2 if is_turn_based else self.unstick_turns_threshold
+        secs_thresh = self.unstick_seconds_threshold * 2.0 if is_turn_based else self.unstick_seconds_threshold
         return (
-            self.stagnant_duration_s >= self.unstick_seconds_threshold
-            or self.stagnant_turns >= self.unstick_turns_threshold
+            self.stagnant_duration_s >= secs_thresh
+            or self.stagnant_turns >= turns_thresh
+            or (self.loop_detected and not is_turn_based)
         )
 
     def mark_unstick_fired(self, elapsed_s: float) -> None:
