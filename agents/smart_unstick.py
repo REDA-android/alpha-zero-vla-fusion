@@ -1,0 +1,99 @@
+from collections import deque
+from typing import Deque, Dict, Optional, Tuple
+from PIL import Image
+
+
+class SmartUnstick:
+    """Detects frozen/menu screens via grayscale frame diffs and tracks action outcomes."""
+
+    def __init__(
+        self,
+        diff_threshold: float = 1.5,
+        unstick_threshold: int = 3,
+        history_len: int = 8,
+    ):
+        self.diff_threshold = diff_threshold
+        self.unstick_threshold = unstick_threshold
+        self.prev_thumb: Optional[bytes] = None
+        self.stagnant_turns: int = 0
+        self.recovery_idx: int = 0
+        self.recent_outcomes: Deque[Tuple[str, float]] = deque(maxlen=history_len)
+        self.action_stats: Dict[str, Tuple[int, float]] = {}
+
+    def reset(self) -> None:
+        self.prev_thumb = None
+        self.stagnant_turns = 0
+        self.recovery_idx = 0
+        self.recent_outcomes.clear()
+        self.action_stats.clear()
+
+    @staticmethod
+    def _downsample(frame: Image.Image) -> bytes:
+        return frame.convert("L").resize((64, 64), Image.BILINEAR).tobytes()
+
+    def observe(self, frame: Image.Image, last_action: str) -> float:
+        """Compute frame difference [0..255] and update stagnation + action memory."""
+        curr = self._downsample(frame)
+        if self.prev_thumb is None:
+            self.prev_thumb = curr
+            return 255.0
+
+        diff = sum(abs(a - b) for a, b in zip(curr, self.prev_thumb)) / len(curr)
+        self.prev_thumb = curr
+
+        if diff < self.diff_threshold:
+            self.stagnant_turns += 1
+        else:
+            self.stagnant_turns = 0
+
+        if last_action and last_action != "none":
+            self.recent_outcomes.append((last_action, diff))
+            cnt, total = self.action_stats.get(last_action, (0, 0.0))
+            self.action_stats[last_action] = (cnt + 1, total + diff)
+
+        return diff
+
+    def is_stuck(self) -> bool:
+        return self.stagnant_turns >= self.unstick_threshold
+
+    def get_feedback_summary(self) -> str:
+        """Return compact feedback for the VLM prompt about recent action effectiveness."""
+        if not self.recent_outcomes:
+            return "No prior actions yet."
+        parts = []
+        for act, diff in list(self.recent_outcomes)[-3:]:
+            status = "changed screen" if diff >= self.diff_threshold else "NO screen change"
+            parts.append(f"{act[:60]} -> {status} (diff={diff:.1f})")
+        stuck_note = ""
+        if self.stagnant_turns >= 2:
+            stuck_note = (
+                f" WARNING: Screen stagnant for {self.stagnant_turns} turns! "
+                "Do NOT repeat the previous action; click a button or try a different key."
+            )
+        return "Recent: " + " ; ".join(parts) + stuck_note
+
+    def next_recovery_choice(self, suggested_keys=None) -> dict:
+        """Return a diverse recovery action dict (0-999 normalized coordinates)."""
+        keys = suggested_keys or ["Space", "Enter", "ArrowRight", "ArrowUp", "w"]
+        candidates = [
+            {"tool": "click", "params": {"x": 500, "y": 500}},
+            {"tool": "press_key", "params": {"key": "Space"}},
+            {"tool": "click", "params": {"x": 500, "y": 650}},
+            {"tool": "press_key", "params": {"key": "Enter"}},
+            {"tool": "click", "params": {"x": 500, "y": 400}},
+            {
+                "tool": "sequence",
+                "params": {"steps": [{"keys": [keys[0]], "buttons": [], "x": 500, "y": 500, "duration_ms": 0}]},
+            },
+            {
+                "tool": "sequence",
+                "params": {
+                    "steps": [
+                        {"keys": [keys[min(2, len(keys) - 1)]], "buttons": [], "x": 500, "y": 500, "duration_ms": 0}
+                    ]
+                },
+            },
+        ]
+        choice = candidates[self.recovery_idx % len(candidates)]
+        self.recovery_idx += 1
+        return choice
