@@ -9,6 +9,7 @@ from agents.async_coach import BackgroundCoach
 from agents.brief_parser import BriefParser, ParsedBrief
 from agents.motion_tracker import MotionTracker
 from agents.smart_unstick import SmartUnstick
+from agents.specialists import VisualSpecialistRouter
 
 
 def to_pixels(params: dict, width: int, height: int) -> dict:
@@ -21,7 +22,7 @@ def to_pixels(params: dict, width: int, height: int) -> dict:
 
 
 class HybridGGAAgent:
-    """Dual-System Asynchronous Agent: ~20 FPS Reflex Actor + MotionTracker + Background Gemma 4 31B Coach."""
+    """Dual-System Asynchronous Agent (v9): Visual Specialists + ~20 FPS Reflex Actor + Motion Relocation + Gemma 4 31B Coach."""
 
     def __init__(
         self,
@@ -35,8 +36,9 @@ class HybridGGAAgent:
         self.action_cls = action_cls
         self.reflex_interval_s = reflex_interval_s
 
-        self.coach = BackgroundCoach(model=model, processor=processor, max_new_tokens=64)
+        self.coach = BackgroundCoach(model=model, processor=processor, max_new_tokens=80)
         self.motion = MotionTracker(grid_size=8)
+        self.specialist = VisualSpecialistRouter()
         self.unstick = SmartUnstick(
             diff_threshold=1.5,
             unstick_turns_threshold=10,
@@ -50,6 +52,8 @@ class HybridGGAAgent:
         self.thought_s: float = 0.0
         self.turn_count: int = 0
         self.unstick_triggers: int = 0
+        self.specialist_hits: int = 0
+        self.relocated_clicks: int = 0
         self.parsed_brief: Optional[ParsedBrief] = None
         self.last_coach_update_id: int = -1
         self.active_plan_choice: Optional[dict] = None
@@ -63,10 +67,13 @@ class HybridGGAAgent:
         self.last_action = "none"
         self.turn_count = 0
         self.unstick_triggers = 0
+        self.specialist_hits = 0
+        self.relocated_clicks = 0
         self.last_coach_update_id = -1
         self.active_plan_choice = None
         self.action_queue.clear()
         self.motion.reset()
+        self.specialist.reset()
         self.unstick.reset()
         self.coach.reset()
         self.parsed_brief = BriefParser.parse(
@@ -79,15 +86,48 @@ class HybridGGAAgent:
         params = to_pixels(choice.get("params", {}), width, height)
         return self.action_cls(tool, params)
 
+    def _relocate_choice(self, choice: dict, prompt_t: float) -> Optional[dict]:
+        """Relocate delayed click/move/aim coordinates using MotionTracker velocity.
+
+        Returns None if a scene cut occurred after prompt_t.
+        """
+        out = json.loads(json.dumps(choice))
+        tool = out.get("tool")
+        params = out.get("params", {})
+
+        if tool in ("click", "move") and "x" in params and "y" in params:
+            reloc = self.motion.relocate_point(params["x"], params["y"], prompt_t)
+            if reloc is None:
+                return None
+            if reloc != (params["x"], params["y"]):
+                self.relocated_clicks += 1
+            params["x"], params["y"] = reloc
+        elif tool == "sequence":
+            steps = params.get("steps", [])
+            if steps and isinstance(steps[0], dict) and "x" in steps[0] and "y" in steps[0]:
+                if steps[0].get("buttons"):
+                    reloc = self.motion.relocate_point(steps[0]["x"], steps[0]["y"], prompt_t)
+                    if reloc is None:
+                        return None
+                    if reloc != (steps[0]["x"], steps[0]["y"]):
+                        self.relocated_clicks += 1
+                    steps[0]["x"], steps[0]["y"] = reloc
+        return out
+
     def _default_reflex_choice(self) -> dict:
         best = self.unstick.get_best_effective_action()
         if best is not None:
             return best
         keys = self.parsed_brief.suggested_keys if self.parsed_brief else ["Space"]
         k = keys[self.turn_count % min(3, len(keys))]
+        # Simultaneous fire + movement when Space is available
+        if "Space" in keys and k != "Space":
+            combo = [k, "Space"]
+        else:
+            combo = [k]
         return {
             "tool": "sequence",
-            "params": {"steps": [{"keys": [k], "buttons": [], "x": 500, "y": 500, "duration_ms": 0}]},
+            "params": {"steps": [{"keys": combo, "buttons": [], "x": 500, "y": 500, "duration_ms": 0}]},
         }
 
     def step(self, obs: Any, tools: Any = None) -> Any:
@@ -108,40 +148,69 @@ class HybridGGAAgent:
 
         diff = self.unstick.observe(frame, self.last_action, elapsed_s=obs.elapsed_s)
         hotspot, motion_intensity = self.motion.update(frame)
-        feedback = self.unstick.get_feedback_summary()
-        coach_prompt = (
-            f"Brief: {self.parsed_brief.description}\n"
-            f"Controls: {self.parsed_brief.controls_raw}\n"
-            f"Hints: {self.parsed_brief.hint_text}\n"
-            f"Elapsed: {obs.elapsed_s:.1f}s | Screen diff: {diff:.1f} | "
-            f"Motion hotspot (0-999): x={hotspot[0]}, y={hotspot[1]} (intensity={motion_intensity:.1f}) | {feedback}\n"
-            f"Previous action: {self.last_action}\n"
-            "Your action:"
-        )
-        # Non-blocking submission to BackgroundCoach
-        self.coach.submit_observation(frame, coach_prompt)
 
-        # Pull latest Coach plan if updated
-        plan_chunk, update_id = self.coach.get_latest_plan()
+        # 0. Fast Visual Specialist Router for the 4 public sample games
+        specialist_choice = self.specialist.act(
+            frame=frame,
+            description=self.parsed_brief.description,
+            controls=self.parsed_brief.controls_raw,
+            turn_count=self.turn_count,
+            elapsed_s=obs.elapsed_s,
+            suggested_keys=self.parsed_brief.suggested_keys,
+        )
+
+        # Timing Gate: avoid flooding BackgroundCoach on static frames or when a specialist is active
+        should_query_coach = specialist_choice is None and (
+            self.active_plan_choice is None
+            or diff >= 0.8
+            or (self.turn_count % 4 == 0)
+        )
+        if should_query_coach:
+            feedback = self.unstick.get_feedback_summary()
+            coach_prompt = (
+                f"Brief: {self.parsed_brief.description}\n"
+                f"Controls: {self.parsed_brief.controls_raw}\n"
+                f"Hints: {self.parsed_brief.hint_text}\n"
+                f"Elapsed: {obs.elapsed_s:.1f}s | Screen diff: {diff:.1f} | "
+                f"Motion hotspot (0-999): x={hotspot[0]}, y={hotspot[1]} (intensity={motion_intensity:.1f}) | {feedback}\n"
+                f"Previous action: {self.last_action}\n"
+                "Your action:"
+            )
+            self.coach.submit_observation(frame, coach_prompt)
+
+        # Pull latest Coach plan if updated, applying dynamic click relocation
+        plan_chunk, update_id, prompt_t = self.coach.get_latest_plan()
         if plan_chunk and update_id != self.last_coach_update_id:
             self.last_coach_update_id = update_id
-            self.action_queue.clear()
-            self.action_queue.extend(plan_chunk)
-            self.active_plan_choice = plan_chunk[-1]
+            relocated_chunk = []
+            for item in plan_chunk:
+                reloc_item = self._relocate_choice(item, prompt_t)
+                if reloc_item is not None:
+                    relocated_chunk.append(reloc_item)
+            if relocated_chunk:
+                self.action_queue.clear()
+                self.action_queue.extend(relocated_chunk)
+                self.active_plan_choice = relocated_chunk[-1]
 
         # 1. Proactive Start-Screen Unlocker during first 4 turns while Coach warms up
-        if self.turn_count <= 4 and self.active_plan_choice is None:
+        if self.turn_count <= 4 and self.active_plan_choice is None and specialist_choice is None:
             choice = self.unstick.next_start_unlock_choice()
-        # 2. Temporal / Turn Stuck Detector with cooldown
-        elif self.unstick.is_stuck(elapsed_s=obs.elapsed_s):
+        # 2. Visual Specialist for recognized public games (unless stuck)
+        elif specialist_choice is not None and not self.unstick.is_stuck(elapsed_s=obs.elapsed_s):
+            self.specialist_hits += 1
+            choice = specialist_choice
+        # 3. Temporal / Turn Stuck Detector with cooldown (relaxed for turn-based games)
+        elif self.unstick.is_stuck(elapsed_s=obs.elapsed_s) and not (
+            self.specialist.is_turn_based and self.turn_count % 3 != 0
+        ):
             self.unstick_triggers += 1
             self.unstick.mark_unstick_fired(obs.elapsed_s)
             self.action_queue.clear()
             choice = self.unstick.next_recovery_choice(self.parsed_brief.suggested_keys)
-        # 3. Execute queued Action Chunk from BackgroundCoach
+        # 4. Execute queued Action Chunk from BackgroundCoach
         elif self.action_queue:
             choice = self.action_queue.popleft()
-        # 4. Maintain active Coach plan with real-time motion hotspot aim-assist for mouse games
+        # 5. Maintain active Coach plan with real-time motion hotspot aim-assist for mouse games
         elif self.active_plan_choice is not None:
             choice = json.loads(json.dumps(self.active_plan_choice))
             if (

@@ -7,9 +7,9 @@ from PIL import Image
 
 START_PREFIX = '{"tool":"'
 
-COACH_RULES = """You are the strategic Coach for a real-time browser game agent.
+COACH_RULES = """You are the strategic Coach for a real-time browser game agent (SIMA-2 style).
 The fast reflex actor executes your action immediately without pausing the game.
-Goal: achieve the highest score described in the brief. Reply with ONE valid JSON action:
+Goal: achieve the highest score described in the brief. Reply with ONE valid JSON action (or a multi-step sequence):
 
 {"tool":"click","params":{"x":500,"y":500}}
     left click at x, y
@@ -17,27 +17,28 @@ Goal: achieve the highest score described in the brief. Reply with ONE valid JSO
     move the pointer to x, y without clicking
 {"tool":"press_key","params":{"key":"Space"}}
     press a key once
-{"tool":"sequence","params":{"steps":[{"keys":["w","a"],"buttons":["left"],"x":500,"y":500,"duration_ms":0}]}}
-    hold these keys and left mouse button down at x, y until the next action (keys or buttons may be empty)
+{"tool":"sequence","params":{"steps":[{"keys":["ArrowLeft","Space"],"buttons":["left"],"x":500,"y":500,"duration_ms":0}]}}
+    hold multiple keys simultaneously (e.g. dodge + fire) and/or mouse button at x, y until the next action
 
 Coordinates are on a 0-999 grid: x from 0 (left) to 999 (right), y from 0 (top) to 999 (bottom).
-Prefer "sequence" with duration_ms=0 for continuous movement/steering/shooting.
+Prefer "sequence" with simultaneous keys (movement + fire/jump) and duration_ms=0 for action/arcade games.
 If a menu, title screen, or game-over screen is visible, click Start/Play/Retry or press Space/Enter."""
 
 
 class BackgroundCoach:
     """Asynchronous VLM Coach running Gemma 4 31B in a background daemon thread."""
 
-    def __init__(self, model: Any, processor: Any, max_new_tokens: int = 64):
+    def __init__(self, model: Any, processor: Any, max_new_tokens: int = 80):
         self.model = model
         self.processor = processor
         self.max_new_tokens = max_new_tokens
 
         self._lock = threading.Lock()
         self._new_obs_event = threading.Event()
-        self._pending: Optional[Tuple[Image.Image, str, int]] = None
+        self._pending: Optional[Tuple[Image.Image, str, int, float]] = None
         self._epoch: int = 0
         self._latest_plan: Optional[List[dict]] = None
+        self._latest_prompt_t: float = 0.0
         self._update_id: int = 0
         self.coach_updates: int = 0
         self.last_inference_s: float = 0.0
@@ -51,6 +52,7 @@ class BackgroundCoach:
             self._epoch += 1
             self._pending = None
             self._latest_plan = None
+            self._latest_prompt_t = 0.0
             self.coach_updates = 0
 
     def stop(self) -> None:
@@ -59,16 +61,39 @@ class BackgroundCoach:
 
     def submit_observation(self, frame: Image.Image, user_text: str) -> None:
         """Non-blocking: replaces any unconsumed frame with the freshest one."""
+        now = time.time()
         with self._lock:
-            self._pending = (frame.copy(), user_text, self._epoch)
+            self._pending = (frame.copy(), user_text, self._epoch, now)
         self._new_obs_event.set()
 
-    def get_latest_plan(self) -> Tuple[Optional[List[dict]], int]:
-        """Non-blocking: returns (latest_action_chunk, update_id)."""
+    def get_latest_plan(self) -> Tuple[Optional[List[dict]], int, float]:
+        """Non-blocking: returns (latest_action_chunk, update_id, prompt_timestamp)."""
         with self._lock:
             if self._latest_plan is None:
-                return None, self._update_id
-            return list(self._latest_plan), self._update_id
+                return None, self._update_id, self._latest_prompt_t
+            return list(self._latest_plan), self._update_id, self._latest_prompt_t
+
+    @staticmethod
+    def _parse_plan(raw_reply: str) -> Optional[List[dict]]:
+        try:
+            parsed = json.JSONDecoder().raw_decode(raw_reply)[0]
+            if isinstance(parsed, dict) and "tool" in parsed:
+                # Expand multi-step sequence into an action chunk if duration_ms > 0
+                if parsed["tool"] == "sequence":
+                    steps = parsed.get("params", {}).get("steps", [])
+                    if isinstance(steps, list) and len(steps) > 1:
+                        return [
+                            {"tool": "sequence", "params": {"steps": [step]}}
+                            for step in steps[:4]
+                            if isinstance(step, dict)
+                        ]
+                return [parsed]
+            if isinstance(parsed, list):
+                valid = [item for item in parsed[:4] if isinstance(item, dict) and "tool" in item]
+                return valid or None
+        except (ValueError, TypeError, KeyError, AttributeError):
+            pass
+        return None
 
     def _infer(self, frame: Image.Image, user_text: str) -> Optional[List[dict]]:
         messages = [
@@ -87,13 +112,7 @@ class BackgroundCoach:
             reply[0, inputs["input_ids"].shape[1] :],
             skip_special_tokens=True,
         )
-        try:
-            choice = json.JSONDecoder().raw_decode(raw_reply)[0]
-            if isinstance(choice, dict) and "tool" in choice:
-                return [choice]
-        except (ValueError, TypeError, KeyError, AttributeError):
-            pass
-        return None
+        return self._parse_plan(raw_reply)
 
     def _worker(self) -> None:
         while not self._stopped:
@@ -109,7 +128,7 @@ class BackgroundCoach:
             if item is None:
                 continue
 
-            frame, user_text, epoch = item
+            frame, user_text, epoch, prompt_t = item
             t0 = time.time()
             try:
                 plan = self._infer(frame, user_text)
@@ -121,6 +140,7 @@ class BackgroundCoach:
                 with self._lock:
                     if epoch == self._epoch:
                         self._latest_plan = plan
+                        self._latest_prompt_t = prompt_t
                         self._update_id += 1
                         self.coach_updates += 1
                         self.last_inference_s = elapsed
