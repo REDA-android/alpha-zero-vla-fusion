@@ -4,18 +4,22 @@ from PIL import Image
 
 
 class SmartUnstick:
-    """Detects frozen/menu screens via grayscale frame diffs and tracks action outcomes."""
+    """Detects frozen/menu screens via grayscale frame diffs + elapsed time and tracks action outcomes."""
 
     def __init__(
         self,
         diff_threshold: float = 1.5,
-        unstick_threshold: int = 3,
+        unstick_turns_threshold: int = 8,
+        unstick_seconds_threshold: float = 1.5,
         history_len: int = 8,
     ):
         self.diff_threshold = diff_threshold
-        self.unstick_threshold = unstick_threshold
+        self.unstick_turns_threshold = unstick_turns_threshold
+        self.unstick_seconds_threshold = unstick_seconds_threshold
         self.prev_thumb: Optional[bytes] = None
         self.stagnant_turns: int = 0
+        self.last_change_s: float = 0.0
+        self.stagnant_duration_s: float = 0.0
         self.recovery_idx: int = 0
         self.recent_outcomes: Deque[Tuple[str, float]] = deque(maxlen=history_len)
         self.action_stats: Dict[str, Tuple[int, float]] = {}
@@ -23,6 +27,8 @@ class SmartUnstick:
     def reset(self) -> None:
         self.prev_thumb = None
         self.stagnant_turns = 0
+        self.last_change_s = 0.0
+        self.stagnant_duration_s = 0.0
         self.recovery_idx = 0
         self.recent_outcomes.clear()
         self.action_stats.clear()
@@ -31,11 +37,13 @@ class SmartUnstick:
     def _downsample(frame: Image.Image) -> bytes:
         return frame.convert("L").resize((64, 64), Image.BILINEAR).tobytes()
 
-    def observe(self, frame: Image.Image, last_action: str) -> float:
-        """Compute frame difference [0..255] and update stagnation + action memory."""
+    def observe(self, frame: Image.Image, last_action: str, elapsed_s: float = 0.0) -> float:
+        """Compute frame difference [0..255] and update temporal + turn stagnation."""
         curr = self._downsample(frame)
         if self.prev_thumb is None:
             self.prev_thumb = curr
+            self.last_change_s = elapsed_s
+            self.stagnant_duration_s = 0.0
             return 255.0
 
         diff = sum(abs(a - b) for a, b in zip(curr, self.prev_thumb)) / len(curr)
@@ -43,8 +51,11 @@ class SmartUnstick:
 
         if diff < self.diff_threshold:
             self.stagnant_turns += 1
+            self.stagnant_duration_s = max(0.0, elapsed_s - self.last_change_s)
         else:
             self.stagnant_turns = 0
+            self.last_change_s = elapsed_s
+            self.stagnant_duration_s = 0.0
 
         if last_action and last_action != "none":
             self.recent_outcomes.append((last_action, diff))
@@ -54,45 +65,56 @@ class SmartUnstick:
         return diff
 
     def is_stuck(self) -> bool:
-        return self.stagnant_turns >= self.unstick_threshold
+        return (
+            self.stagnant_duration_s >= self.unstick_seconds_threshold
+            or self.stagnant_turns >= self.unstick_turns_threshold
+        )
 
     def get_feedback_summary(self) -> str:
-        """Return compact feedback for the VLM prompt about recent action effectiveness."""
+        """Return compact feedback for the VLM Coach prompt about recent action effectiveness."""
         if not self.recent_outcomes:
             return "No prior actions yet."
         parts = []
         for act, diff in list(self.recent_outcomes)[-3:]:
             status = "changed screen" if diff >= self.diff_threshold else "NO screen change"
-            parts.append(f"{act[:60]} -> {status} (diff={diff:.1f})")
+            parts.append(f"{act[:50]} -> {status} (diff={diff:.1f})")
         stuck_note = ""
-        if self.stagnant_turns >= 2:
+        if self.is_stuck():
             stuck_note = (
-                f" WARNING: Screen stagnant for {self.stagnant_turns} turns! "
-                "Do NOT repeat the previous action; click a button or try a different key."
+                f" WARNING: Screen stagnant for {self.stagnant_duration_s:.1f}s ({self.stagnant_turns} turns)! "
+                "Do NOT repeat the previous action; click a Start/Play button or try a different key."
             )
         return "Recent: " + " ; ".join(parts) + stuck_note
 
+    def next_start_unlock_choice(self) -> dict:
+        """Proactive Start-Screen Unlocker sequence for the first seconds of a game."""
+        start_moves = [
+            {"tool": "click", "params": {"x": 500, "y": 500}},
+            {"tool": "press_key", "params": {"key": "Space"}},
+            {"tool": "click", "params": {"x": 500, "y": 650}},
+            {"tool": "press_key", "params": {"key": "Enter"}},
+            {"tool": "click", "params": {"x": 500, "y": 420}},
+        ]
+        choice = start_moves[self.recovery_idx % len(start_moves)]
+        self.recovery_idx += 1
+        return choice
+
     def next_recovery_choice(self, suggested_keys=None) -> dict:
         """Return a diverse recovery action dict (0-999 normalized coordinates)."""
-        keys = suggested_keys or ["Space", "Enter", "ArrowRight", "ArrowUp", "w"]
+        keys = suggested_keys or ["Space", "Enter", "ArrowRight", "ArrowLeft", "ArrowUp", "w", "d"]
+        k0 = keys[0]
+        k1 = keys[min(1, len(keys) - 1)]
+        k2 = keys[min(2, len(keys) - 1)]
         candidates = [
             {"tool": "click", "params": {"x": 500, "y": 500}},
             {"tool": "press_key", "params": {"key": "Space"}},
             {"tool": "click", "params": {"x": 500, "y": 650}},
             {"tool": "press_key", "params": {"key": "Enter"}},
-            {"tool": "click", "params": {"x": 500, "y": 400}},
-            {
-                "tool": "sequence",
-                "params": {"steps": [{"keys": [keys[0]], "buttons": [], "x": 500, "y": 500, "duration_ms": 0}]},
-            },
-            {
-                "tool": "sequence",
-                "params": {
-                    "steps": [
-                        {"keys": [keys[min(2, len(keys) - 1)]], "buttons": [], "x": 500, "y": 500, "duration_ms": 0}
-                    ]
-                },
-            },
+            {"tool": "sequence", "params": {"steps": [{"keys": [k0], "buttons": [], "x": 500, "y": 500, "duration_ms": 0}]}},
+            {"tool": "sequence", "params": {"steps": [{"keys": [k1], "buttons": [], "x": 500, "y": 500, "duration_ms": 0}]}},
+            {"tool": "sequence", "params": {"steps": [{"keys": [k2, "Space"], "buttons": [], "x": 500, "y": 500, "duration_ms": 0}]}},
+            {"tool": "click", "params": {"x": 350, "y": 500}},
+            {"tool": "click", "params": {"x": 650, "y": 500}},
         ]
         choice = candidates[self.recovery_idx % len(candidates)]
         self.recovery_idx += 1
